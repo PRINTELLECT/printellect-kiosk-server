@@ -2,6 +2,7 @@ import { db, auth } from './firebase.js';
 import { signInAnonymously } from 'firebase/auth';
 import { collection, query, where, onSnapshot, getDocs, doc, updateDoc } from 'firebase/firestore';
 import * as printer from './printer.js';
+import { updateKioskQrInTmp } from './qrManager.js';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -116,6 +117,26 @@ async function startDaemon() {
     console.error('Firebase Auth Error:', error);
     process.exit(1);
   }
+
+  // Listen for QR code generation / rotation from printellectshop webapp
+  const sessionDocRef = doc(db, 'kiosk-sessions', sessionId);
+  onSnapshot(sessionDocRef, async (docSnap) => {
+    if (!docSnap.exists()) {
+      console.log(`[QR SYNC] Waiting for kiosk-sessions/${sessionId} to be initialized by shop webapp...`);
+      return;
+    }
+    const sessionData = docSnap.data();
+    const token = sessionData && sessionData.token;
+    if (token) {
+      try {
+        await updateKioskQrInTmp(sessionId, token);
+      } catch (qrErr) {
+        console.error('[QR SYNC] Error updating QR in /tmp:', qrErr);
+      }
+    }
+  }, (error) => {
+    console.error('[QR SYNC] Session Listener Error:', error);
+  });
 
   const tasksRef = collection(db, 'tasks');
   const q = query(

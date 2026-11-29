@@ -12,6 +12,7 @@
   "type": "module",
   "dependencies": {
     "firebase": "^12.16.0",
-    "pdf-to-printer": "^5.8.0"
+    "pdf-to-printer": "^5.8.0",
+    "qrcode": "^1.5.4"
   }
 }
