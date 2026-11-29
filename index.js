@@ -127,9 +127,24 @@ async function startDaemon() {
     }
     const sessionData = docSnap.data();
     const token = sessionData && sessionData.token;
+    const explicitUrl = sessionData && sessionData['qr-url'];
     if (token) {
       try {
-        await updateKioskQrInTmp(sessionId, token);
+        const res = await updateKioskQrInTmp(sessionId, token, {
+          url: explicitUrl || undefined,
+          size: config && config.qrSize ? Number(config.qrSize) : undefined,
+        });
+        if (res.replaced || sessionData['daemon-synced-token'] !== token) {
+          try {
+            await updateDoc(sessionDocRef, {
+              'daemon-synced-token': token,
+              'daemon-synced-url': res.url,
+              'daemon-synced-at': new Date().toISOString(),
+            });
+          } catch (_) {
+            // Ignore if anonymous auth lacks write permission on kiosk-sessions
+          }
+        }
       } catch (qrErr) {
         console.error('[QR SYNC] Error updating QR in /tmp:', qrErr);
       }
