@@ -1,0 +1,20 @@
+{
+  "hosts": [
+    "192.168.125.101",
+    "192.168.125.133"
+  ],
+  "serialMap": {
+    "192.168.125.101": "KRMY02614",
+    "192.168.125.133": "5BW53481"
+  },
+  "bwPrinterHost": "192.168.125.133",
+  "colorPrinterHost": "192.168.125.101",
+  "community": "public",
+  "cloudIngestUrl": "https://us-central1-printellectsystems.cloudfunctions.net/ingestPrinterReading",
+  "sendRawCounters": false,
+  "pollIdleMs": 15000,
+  "pollFastMs": 2500,
+  "heartbeatMs": 300000,
+  "offlineQueueMax": 100,
+  "configRefreshMs": 300000
+}

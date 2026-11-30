@@ -3,7 +3,7 @@ import { signInAnonymously } from 'firebase/auth';
 import { collection, query, where, onSnapshot, getDocs, doc, updateDoc } from 'firebase/firestore';
 import * as printer from './printer.js';
 import { updateKioskQrInTmp } from './qrManager.js';
-import { startPoller, setJobActive, snapshotPrintCounter } from './pollPrinters.js';
+import { startPoller, setJobActive, snapshotPrintCounter, getPollerHostOverrides } from './pollPrinters.js';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -119,8 +119,8 @@ async function startDaemon() {
     process.exit(1);
   }
 
-  // Start embedded SNMP printer poller when configured in .env (can also run standalone via pm2)
-  if (process.env.PRINTER_HOSTS && process.env.DISABLE_EMBEDDED_POLLER !== 'true') {
+  // Start embedded SNMP printer poller using Firebase Storage config (`kiosk-configs/{shopId}/printer-config.json`)
+  if (process.env.DISABLE_EMBEDDED_POLLER !== 'true') {
     startPoller({ shopId: process.env.SHOP_ID || sessionId });
   }
 
@@ -348,14 +348,15 @@ async function processJob(jobId, jobData, config) {
 
           // Snapshot SNMP print counter before sending job (spec 4.5)
           const resolveHost = (printerName) => {
+            const storageHosts = getPollerHostOverrides();
             if (config.printerHosts && printerName && config.printerHosts[printerName]) {
               return config.printerHosts[printerName];
             }
-            if (printerName === config.colorPrinter && process.env.COLOR_PRINTER_HOST) {
-              return process.env.COLOR_PRINTER_HOST;
+            if (printerName === config.colorPrinter) {
+              return storageHosts.colorPrinterHost || process.env.COLOR_PRINTER_HOST || null;
             }
-            if (printerName === config.bwPrinter && process.env.BW_PRINTER_HOST) {
-              return process.env.BW_PRINTER_HOST;
+            if (printerName === config.bwPrinter) {
+              return storageHosts.bwPrinterHost || process.env.BW_PRINTER_HOST || null;
             }
             return null;
           };

@@ -6,3 +6,4 @@ dist/
 .env
 logs/
 .printer-cache.json
+.kiosk-config-cache-*.json
