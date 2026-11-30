@@ -3,6 +3,7 @@ import { signInAnonymously } from 'firebase/auth';
 import { collection, query, where, onSnapshot, getDocs, doc, updateDoc } from 'firebase/firestore';
 import * as printer from './printer.js';
 import { updateKioskQrInTmp } from './qrManager.js';
+import { startPoller, setJobActive, snapshotPrintCounter } from './pollPrinters.js';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -118,6 +119,11 @@ async function startDaemon() {
     process.exit(1);
   }
 
+  // Start embedded SNMP printer poller when configured in .env (can also run standalone via pm2)
+  if (process.env.PRINTER_HOSTS && process.env.DISABLE_EMBEDDED_POLLER !== 'true') {
+    startPoller({ shopId: process.env.SHOP_ID || sessionId });
+  }
+
   // Listen for QR code generation / rotation from printellectshop webapp
   const sessionDocRef = doc(db, 'kiosk-sessions', sessionId);
   onSnapshot(sessionDocRef, async (docSnap) => {
@@ -183,6 +189,7 @@ async function startDaemon() {
 }
 
 async function processJob(jobId, jobData, config) {
+  setJobActive(true);
   try {
     const taskDocRef = doc(db, 'tasks', jobId);
 
@@ -339,6 +346,23 @@ async function processJob(jobId, jobData, config) {
             pageSize: pageSize || 'Default',
           });
 
+          // Snapshot SNMP print counter before sending job (spec 4.5)
+          const resolveHost = (printerName) => {
+            if (config.printerHosts && printerName && config.printerHosts[printerName]) {
+              return config.printerHosts[printerName];
+            }
+            if (printerName === config.colorPrinter && process.env.COLOR_PRINTER_HOST) {
+              return process.env.COLOR_PRINTER_HOST;
+            }
+            if (printerName === config.bwPrinter && process.env.BW_PRINTER_HOST) {
+              return process.env.BW_PRINTER_HOST;
+            }
+            return null;
+          };
+
+          let activeHost = resolveHost(targetPrinter);
+          const beforePrintCount = activeHost ? await snapshotPrintCounter(activeHost) : null;
+
           // Print the file to the mapped printer
           try {
             await printer.print(filePath, printOptions);
@@ -357,6 +381,7 @@ async function processJob(jobId, jobData, config) {
             if (!isColor && targetPrinter === config.bwPrinter && config.colorPrinter) {
               try {
                 console.log(`[FALLBACK] Routing B&W file ${fileName} to Color Printer (Tray 2): ${config.colorPrinter}`);
+                activeHost = resolveHost(config.colorPrinter);
                 await printer.print(filePath, { ...printOptions, printer: config.colorPrinter, color: false });
                 console.log(`✅ Successfully printed ${fileName} on fallback printer (${config.colorPrinter})`);
                 printedOnColor = true;
@@ -367,6 +392,14 @@ async function processJob(jobId, jobData, config) {
               console.error(`❌ Fallback skipped: Color job ${fileName} cannot be sent to B&W printer.`);
             } else {
               console.error(`❌ No suitable fallback printer available for ${fileName}.`);
+            }
+          }
+
+          if (activeHost && beforePrintCount !== null) {
+            const afterPrintCount = await snapshotPrintCounter(activeHost);
+            if (afterPrintCount !== null) {
+              const printedDelta = afterPrintCount - beforePrintCount;
+              console.log(`[COUNTER AUDIT] Job ${jobId} (${fileName}): printed_actual=${printedDelta} vs charged=${totalFilePages} (before=${beforePrintCount}, after=${afterPrintCount})`);
             }
           }
         } catch (err) {
@@ -413,6 +446,8 @@ async function processJob(jobId, jobData, config) {
   } catch (error) {
     processingJobs.delete(jobId);
     console.error(`[ERROR] Failed to process job ${jobId}:`, error);
+  } finally {
+    setJobActive(false);
   }
 }
 

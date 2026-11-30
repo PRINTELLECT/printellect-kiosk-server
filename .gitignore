@@ -3,3 +3,6 @@ config.json
 .keys/
 .node24/
 dist/
+.env
+logs/
+.printer-cache.json

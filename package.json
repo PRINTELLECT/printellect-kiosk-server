@@ -11,7 +11,9 @@
   "license": "ISC",
   "type": "module",
   "dependencies": {
+    "dotenv": "^18.0.10",
     "firebase": "^12.16.0",
+    "net-snmp": "^3.29.3",
     "pdf-to-printer": "^5.8.0",
     "qrcode": "^1.5.4"
   }
