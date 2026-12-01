@@ -177,21 +177,32 @@ class PrinterPoller {
     this._wakeLoop();
   }
 
-  async snapshotPrintCounter(host) {
+  async readPrinterSnapshot(host) {
     if (!host) return null;
     try {
       const snap = await readPrinter(host, { community: this.community });
-      if (snap && snap.reachable && snap.counters && typeof snap.counters.print === 'number') {
-        if (snap.serial) {
-          this.identityCache[host] = { serial: snap.serial, model: snap.model };
-          saveIdentityCache(this.identityCache);
-        }
-        return snap.counters.print;
+      if (snap && snap.reachable && snap.serial) {
+        this.identityCache[host] = { serial: snap.serial, model: snap.model };
+        saveIdentityCache(this.identityCache);
       }
+      if (snap) {
+        this.latestSnapshots.set(host, snap);
+      }
+      return snap;
     } catch (err) {
-      log('WARN', `snapshotPrintCounter failed for ${host}: ${err.message}`);
+      log('WARN', `readPrinterSnapshot failed for ${host}: ${err.message}`);
+      return this.latestSnapshots.get(host) ?? null;
     }
-    return this.latestSnapshots.get(host)?.counters?.print ?? null;
+  }
+
+  async snapshotPrintCounter(host) {
+    const snap = await this.readPrinterSnapshot(host);
+    if (snap && snap.counters) {
+      if (typeof snap.counters.print === 'number') return snap.counters.print;
+      if (typeof snap.counters.total === 'number') return snap.counters.total;
+    }
+    return this.latestSnapshots.get(host)?.counters?.print ??
+      this.latestSnapshots.get(host)?.counters?.total ?? null;
   }
 
   async postWithBackoff(payload, maxAttempts = 3) {
@@ -399,6 +410,14 @@ const defaultPoller = new PrinterPoller();
 
 export async function snapshotPrintCounter(host) {
   return defaultPoller.snapshotPrintCounter(host);
+}
+
+export async function readPrinterSnapshot(host) {
+  return defaultPoller.readPrinterSnapshot(host);
+}
+
+export function triggerPollNow() {
+  defaultPoller._wakeLoop();
 }
 
 export function setJobActive(active) {

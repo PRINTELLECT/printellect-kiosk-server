@@ -3,7 +3,15 @@ import { signInAnonymously } from 'firebase/auth';
 import { collection, query, where, onSnapshot, getDocs, doc, updateDoc } from 'firebase/firestore';
 import * as printer from './printer.js';
 import { updateKioskQrInTmp } from './qrManager.js';
-import { startPoller, setJobActive, snapshotPrintCounter, getPollerHostOverrides } from './pollPrinters.js';
+import {
+  startPoller,
+  setJobActive,
+  snapshotPrintCounter,
+  readPrinterSnapshot,
+  triggerPollNow,
+  getPollerHostOverrides,
+} from './pollPrinters.js';
+import { waitForPhysicalCompletion } from './printCompletion.js';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -208,6 +216,40 @@ async function processJob(jobId, jobData, config) {
     let printedOnColor = false;
     let hasColorFile = false;
     let hasBwFile = false;
+    const dispatchedPrints = [];
+    const beforeCountByHost = new Map();
+
+    try {
+      await updateDoc(taskDocRef, {
+        'printing-stage': 'printing',
+        'printing-started-at': new Date(),
+        'printer-error': null,
+      });
+    } catch (_) {
+      // Non-fatal if task stage fields cannot be written
+    }
+
+    const resolveHost = (printerName) => {
+      const storageHosts = getPollerHostOverrides();
+      if (config.printerHosts && printerName && config.printerHosts[printerName]) {
+        return config.printerHosts[printerName];
+      }
+      if (printerName === config.colorPrinter) {
+        return storageHosts.colorPrinterHost || process.env.COLOR_PRINTER_HOST || null;
+      }
+      if (printerName === config.bwPrinter) {
+        return storageHosts.bwPrinterHost || process.env.BW_PRINTER_HOST || null;
+      }
+      return null;
+    };
+
+    const getInitialHostCount = async (host) => {
+      if (!host) return null;
+      if (beforeCountByHost.has(host)) return beforeCountByHost.get(host);
+      const count = await snapshotPrintCounter(host);
+      beforeCountByHost.set(host, count);
+      return count;
+    };
 
     for (const fileDoc of filesSnap.docs) {
       const fileData = fileDoc.data();
@@ -346,28 +388,18 @@ async function processJob(jobId, jobData, config) {
             pageSize: pageSize || 'Default',
           });
 
-          // Snapshot SNMP print counter before sending job (spec 4.5)
-          const resolveHost = (printerName) => {
-            const storageHosts = getPollerHostOverrides();
-            if (config.printerHosts && printerName && config.printerHosts[printerName]) {
-              return config.printerHosts[printerName];
-            }
-            if (printerName === config.colorPrinter) {
-              return storageHosts.colorPrinterHost || process.env.COLOR_PRINTER_HOST || null;
-            }
-            if (printerName === config.bwPrinter) {
-              return storageHosts.bwPrinterHost || process.env.BW_PRINTER_HOST || null;
-            }
-            return null;
-          };
-
+          // Snapshot SNMP print counter before sending first job to this printer host
           let activeHost = resolveHost(targetPrinter);
-          const beforePrintCount = activeHost ? await snapshotPrintCounter(activeHost) : null;
+          let effectivePrinter = targetPrinter;
+          let beforePrintCount = await getInitialHostCount(activeHost);
+          let printStdout = null;
+          let didSpool = false;
 
           // Print the file to the mapped printer
           try {
-            await printer.print(filePath, printOptions);
-            console.log(`✅ Successfully printed ${fileName} on ${targetPrinter || 'Default'}`);
+            printStdout = await printer.print(filePath, printOptions);
+            didSpool = true;
+            console.log(`✅ Spooled ${fileName} on ${targetPrinter || 'Default'}`);
             if (targetPrinter === config.colorPrinter) {
               printedOnColor = true;
             } else {
@@ -382,9 +414,12 @@ async function processJob(jobId, jobData, config) {
             if (!isColor && targetPrinter === config.bwPrinter && config.colorPrinter) {
               try {
                 console.log(`[FALLBACK] Routing B&W file ${fileName} to Color Printer (Tray 2): ${config.colorPrinter}`);
+                effectivePrinter = config.colorPrinter;
                 activeHost = resolveHost(config.colorPrinter);
-                await printer.print(filePath, { ...printOptions, printer: config.colorPrinter, color: false });
-                console.log(`✅ Successfully printed ${fileName} on fallback printer (${config.colorPrinter})`);
+                beforePrintCount = await getInitialHostCount(activeHost);
+                printStdout = await printer.print(filePath, { ...printOptions, printer: config.colorPrinter, color: false });
+                didSpool = true;
+                console.log(`✅ Spooled ${fileName} on fallback printer (${config.colorPrinter})`);
                 printedOnColor = true;
               } catch (fallbackErr) {
                 console.error(`❌ Fallback to Color Printer also failed for ${fileName}:`, fallbackErr);
@@ -396,12 +431,15 @@ async function processJob(jobId, jobData, config) {
             }
           }
 
-          if (activeHost && beforePrintCount !== null) {
-            const afterPrintCount = await snapshotPrintCounter(activeHost);
-            if (afterPrintCount !== null) {
-              const printedDelta = afterPrintCount - beforePrintCount;
-              console.log(`[COUNTER AUDIT] Job ${jobId} (${fileName}): printed_actual=${printedDelta} vs charged=${totalFilePages} (before=${beforePrintCount}, after=${afterPrintCount})`);
-            }
+          if (didSpool) {
+            dispatchedPrints.push({
+              fileName,
+              targetPrinter: effectivePrinter,
+              host: activeHost,
+              cupsJobId: printer.parseCupsJobId(printStdout),
+              beforePrintCount,
+              totalFilePages,
+            });
           }
         } catch (err) {
           console.error(`❌ Error downloading/processing file ${fileName}:`, err);
@@ -423,6 +461,40 @@ async function processJob(jobId, jobData, config) {
       }
     }
 
+    if (dispatchedPrints.length === 0) {
+      console.error(`[ERROR] Job ${jobId} did not spool any files successfully; keeping task open without opening door.`);
+      try {
+        await updateDoc(taskDocRef, {
+          'printing-stage': 'error',
+          'printer-error': ['print_dispatch_failed'],
+        });
+      } catch (_) { }
+      return;
+    }
+
+    console.log(`[JOB ${jobId}] Waiting for physical print completion (${dispatchedPrints.length} file(s))...`);
+    const completion = await waitForPhysicalCompletion({
+      jobs: dispatchedPrints,
+      readSnapshot: readPrinterSnapshot,
+      isCupsPending: printer.isCupsJobPending,
+      onTriggerPoll: triggerPollNow,
+      onStageChange: async ({ stage, errors }) => {
+        try {
+          await updateDoc(taskDocRef, {
+            'printing-stage': stage,
+            'printer-error': errors.length > 0 ? errors : null,
+          });
+        } catch (_) { }
+      },
+    });
+
+    if (completion.timedOut) {
+      console.warn(`[WARN] Job ${jobId} timed out waiting for SNMP idle; proceeding carefully.`);
+    }
+    for (const [host, info] of Object.entries(completion.counterDeltas)) {
+      console.log(`[COUNTER AUDIT] Job ${jobId} (${host}): printed_actual=${info.delta} vs expected=${info.expected} (before=${info.before}, after=${info.after})`);
+    }
+
     // Determine collection trays for output
     const collectionTrays = [];
     if (printedOnBw) collectionTrays.push('Tray 1');
@@ -435,13 +507,16 @@ async function processJob(jobId, jobData, config) {
       if (collectionTrays.length === 0) collectionTrays.push('Tray 1');
     }
 
-    console.log(`\n🎉 [KIOSK OUTPUT] Job ${jobId} finished! Collection Tray(s): ${collectionTrays.join(' and ')}`);
+    console.log(`\n🎉 [KIOSK OUTPUT] Job ${jobId} physically completed! Collection Tray(s): ${collectionTrays.join(' and ')}`);
 
-    // Update Firestore status to 'completed' with collection tray information
+    // Update Firestore status to 'completed' (triggers onKioskJobPrinted -> door open)
     await updateDoc(taskDocRef, {
       status: 'completed',
       'completed-time': new Date(),
       'collection-trays': collectionTrays,
+      'printing-stage': 'completed',
+      'printer-error': null,
+      ...(completion.serials.length > 0 ? { 'printer-serials': completion.serials } : {}),
     });
     console.log(`Updated job ${jobId} status to completed with collection-trays.`);
   } catch (error) {

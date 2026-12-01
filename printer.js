@@ -299,10 +299,44 @@ export async function print(filePath, options = {}) {
   }
 }
 
+export function parseCupsJobId(stdout) {
+  if (!stdout || typeof stdout !== 'string') return null;
+  const match = stdout.match(/request id is\s+([^\s(]+)/i);
+  return match ? match[1].trim() : null;
+}
+
+/**
+ * Checks whether a CUPS job ID is still present in the non-completed queue.
+ * Returns true if pending, false if finished, or null if lpstat check failed.
+ */
+export async function isCupsJobPending(cupsJobId, printerName) {
+  if (isWindows || !cupsJobId) return false;
+  try {
+    const args = ['-W', 'not-completed'];
+    if (printerName && isSafeQueueName(printerName)) {
+      args.push('-o', printerName.trim());
+    } else {
+      args.push('-o');
+    }
+    const { stdout } = await execFileAsync('lpstat', args);
+    const lines = stdout.split('\n');
+    for (const line of lines) {
+      const firstToken = line.trim().split(/\s+/)[0];
+      if (firstToken === cupsJobId) return true;
+    }
+    return false;
+  } catch (err) {
+    console.warn(`isCupsJobPending(${cupsJobId}) check warning: ${err.message}`);
+    return null;
+  }
+}
+
 export default {
   isSafeQueueName,
   getPrinters,
   resolveScalingOptions,
   resolveOrientationOptions,
+  parseCupsJobId,
+  isCupsJobPending,
   print,
 };
